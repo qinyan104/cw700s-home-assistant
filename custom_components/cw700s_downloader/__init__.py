@@ -38,9 +38,15 @@ STATE_FILE = Path("/config/cw700s_sync_state.json")
 LOG_FILE = Path("/config/cw700s_sync.log")
 DOWNLOADER = Path("/config/cw700s_download.py")
 
+# 扫描窗口（天）：小米云通常保留约 7 天，这里刻意设为 30 天作保底，
+# 确保手动触发或长时间未同步时也不容易漏查。
 INITIAL_DAYS = 35
 INCREMENTAL_DAYS = 30
 MAX_EVENTS_PER_DAY = 1000
+
+# 日志自动轮转：单个日志达到 5 MB 后归档，最多保留 3 份历史日志
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
 
 # 受控并发：不要一次开得过高，避免小米云限流
 QUERY_CONCURRENCY = 2
@@ -80,8 +86,32 @@ SYNC_SCHEMA = vol.Schema(
 )
 
 
+def _rotate_log_if_needed() -> None:
+    try:
+        if (
+            not LOG_FILE.exists()
+            or LOG_FILE.stat().st_size < LOG_MAX_BYTES
+        ):
+            return
+
+        for index in range(LOG_BACKUP_COUNT, 0, -1):
+            source = (
+                LOG_FILE
+                if index == 1
+                else LOG_FILE.with_name(f"{LOG_FILE.name}.{index - 1}")
+            )
+            target = LOG_FILE.with_name(f"{LOG_FILE.name}.{index}")
+
+            if source.exists():
+                source.replace(target)
+    except OSError:
+        # 轮转失败不应中断录像同步
+        pass
+
+
 def _append_log(message: str) -> None:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _rotate_log_if_needed()
 
     with LOG_FILE.open("a", encoding="utf-8") as file:
         file.write(f"[{stamp}] {message}\n")
@@ -147,6 +177,17 @@ async def _save_state_async(
     )
 
 
+def _classify_event_group(label: str) -> str:
+    """Classify single or composite motion event names consistently."""
+    normalized = str(label or "").lower()
+
+    if "peoplemotion" in normalized:
+        return "people_motion"
+    if "objectmotion" in normalized:
+        return "object_motion"
+    return "other_motion"
+
+
 def _scan_library_stats() -> dict[str, Any]:
     stats: dict[str, Any] = {
         "total_videos": 0,
@@ -180,14 +221,12 @@ def _scan_library_stats() -> dict[str, Any]:
             stats["total_videos"] += 1
             stats["storage_bytes"] += item.st_size
 
-            parts = set(path.parts)
+            try:
+                relative_label = str(path.relative_to(DESTINATION_ROOT))
+            except ValueError:
+                relative_label = str(path)
 
-            if "PeopleMotion" in parts:
-                stats["people_motion"] += 1
-            elif "ObjectMotion" in parts:
-                stats["object_motion"] += 1
-            else:
-                stats["other_motion"] += 1
+            stats[_classify_event_group(relative_label)] += 1
 
             if item.st_mtime > latest_mtime:
                 latest_mtime = item.st_mtime
@@ -216,6 +255,96 @@ def _scan_library_stats() -> dict[str, Any]:
 
         stats["latest_file_time"] = datetime.fromtimestamp(
             latest_mtime
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
+    return stats
+
+
+def _compute_library_stats(state: dict[str, Any]) -> dict[str, Any]:
+    """Compute library statistics from sync state to avoid full SMB scans.
+
+    Falls back to a directory scan only when the state has no downloaded
+    records yet (for example, right after resetting the state file).
+    """
+    storage_available = DESTINATION_ROOT.exists()
+    events = state.get("events") if isinstance(state, dict) else None
+
+    stats: dict[str, Any] = {
+        "total_videos": 0,
+        "people_motion": 0,
+        "object_motion": 0,
+        "other_motion": 0,
+        "storage_bytes": 0,
+        "storage_mb": 0.0,
+        "storage_gb": 0.0,
+        "latest_file": "",
+        "latest_file_time": "",
+        "storage_available": storage_available,
+    }
+
+    if not isinstance(events, dict):
+        return _scan_library_stats() if storage_available else stats
+
+    latest_ts = -1
+    latest_path_text = ""
+    latest_time_text = ""
+
+    for raw in events.values():
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("status") != "downloaded":
+            continue
+
+        size_bytes = int(raw.get("size_bytes") or 0)
+        if size_bytes <= 0:
+            continue
+
+        stats["total_videos"] += 1
+        stats["storage_bytes"] += size_bytes
+
+        label = str(
+            raw.get("event_type")
+            or raw.get("output_path")
+            or ""
+        )
+        stats[_classify_event_group(label)] += 1
+
+        created = int(
+            raw.get("create_time")
+            or raw.get("createTime")
+            or 0
+        )
+        if created >= latest_ts:
+            latest_ts = created
+            latest_path_text = str(raw.get("output_path") or "")
+            latest_time_text = str(raw.get("local_time") or "")
+
+    if stats["total_videos"] == 0 and storage_available:
+        return _scan_library_stats()
+
+    stats["storage_mb"] = round(
+        stats["storage_bytes"] / 1024 / 1024,
+        1,
+    )
+    stats["storage_gb"] = round(
+        stats["storage_bytes"] / 1024 / 1024 / 1024,
+        3,
+    )
+
+    if latest_path_text:
+        latest_path = Path(latest_path_text)
+        try:
+            stats["latest_file"] = str(
+                latest_path.relative_to(DESTINATION_ROOT)
+            )
+        except ValueError:
+            stats["latest_file"] = latest_path_text
+
+    if latest_time_text:
+        stats["latest_file_time"] = latest_time_text
+    elif latest_ts > 0:
+        stats["latest_file_time"] = datetime.fromtimestamp(
+            latest_ts / 1000
         ).strftime("%Y-%m-%d %H:%M:%S")
 
     return stats
@@ -264,7 +393,8 @@ async def _refresh_idle_status(
         _load_state
     )
     stats = await hass.async_add_executor_job(
-        _scan_library_stats
+        _compute_library_stats,
+        state,
     )
 
     meta = state.get("meta", {})
@@ -1730,7 +1860,8 @@ async def _run_sync(
     )
 
     stats = await hass.async_add_executor_job(
-        _scan_library_stats
+        _compute_library_stats,
+        state,
     )
 
     _set_status(

@@ -1,6 +1,6 @@
 # 05. Windows 本地 AI 分类（可选）
 
-> 可选增强：不安装 AI，不会影响 Home Assistant 下载、归档或健康检查。
+> 可选增强：不安装 AI，不会影响 Home Assistant 下载、归档或健康检查。AI 虚拟环境（PyTorch/OpenCV/Ultralytics）和复制出来的人物视频副本通常需要数 GB 空间；如果不需要二次分类，直接跳过本章即可。以后不想要了，直接删除 `D:\CW700S\AI` 并撤掉 Home Assistant 中的 AI 配置，不会影响任何原始录像。
 
 完成本章后，Windows 会分析已经归档的 `ObjectMotion` 录像，并把人物、车辆和动物分类结果写入本地 SQLite 数据库。
 

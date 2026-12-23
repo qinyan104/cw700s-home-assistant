@@ -99,11 +99,20 @@ ha core restart
 
 没有近期告警时，先制造一次能正常上报的移动告警，等待录像出现在 Xiaomi Home，再执行一次 `full_scan: true`。
 
-## FFmpeg 查找或媒体处理失败
+## FFmpeg 查找、完整性校验或媒体处理失败
 
 查看 `sensor.cw700s_sync_status` 的错误属性和 Home Assistant Core 日志。Terminal & SSH 应用与 Home Assistant Core 是不同容器，因此应用中的 `ffmpeg -version` 不能证明下载器可用。
 
-保留错误类型即可；小米云返回的完整 M3U8 或签名 URL 不得公开。
+下载脚本在合并后会调用 `ffprobe` 检查视频流和时长：
+
+- 如果提示“视频完整性校验失败”，说明该片段下载不完整或源流异常，脚本会自动删掉残缺临时文件并标记为 `failed`，下次同步会重新尝试下载；
+- 如果提示“未找到 ffprobe”，脚本会跳过流校验并继续保存，只检查文件大小大于 0。
+
+保留错误类型即可；下载脚本已自动把日志里的 URL 查询参数脱敏为 `?<redacted>`，但公开求助前仍建议再次检查。
+
+## 日志文件出现 `.1` / `.2` / `.3`
+
+`/config/cw700s_sync.log` 达到 5 MB 后会自动轮转为 `cw700s_sync.log.1`～`.3`，最多保留 3 份历史日志，防止长期运行把磁盘写满。这是正常现象，排查最近问题看 `cw700s_sync.log` 即可。
 
 ## SMB 不可用或只读
 
